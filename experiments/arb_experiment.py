@@ -62,7 +62,8 @@ sys.path.insert(0, AGENT_DIR_DEFAULT)
 try:
     from main import (evaluate_reflex,  # the agent's canonical L0 rule catalog
                       fuse_severity,
-                      composite_risk)
+                      composite_risk_detail,
+                      RISK_VARIANTS)
 except ImportError:
     sys.exit("[-] could not import from agent/main.py — "
              "pass --agent-dir with the correct path")
@@ -72,15 +73,16 @@ except ImportError:
 # loading + layer evaluation
 # ---------------------------------------------------------------------------
 
-def fused_verdicts(samples, p, threshold, fusion_k):
+def fused_verdicts(samples, p, threshold, fusion_k, risk_variant="status_quo"):
     """Replicate the agent's fused pipeline at verdict level.
 
-    For each sample: run L0, fuse every finding's severity with the
-    out-of-fold p, add the L1-only compound finding exactly as diagnose()
-    does, then compute composite_risk. Returns (risk_scores, verdicts)
-    where verdict=1 mirrors main()'s "action required" boundary (risk >= 0.5).
+    The composite-risk formula is imported from agent/main.py
+    (composite_risk_detail) so the experiment can never drift from the
+    deployed agent; risk_variant selects the issue #22 candidate.
+    Returns (scores, verdicts, drivers). Verdict boundary mirrors
+    main()'s rounded "healthy if risk < 0.5".
     """
-    scores, verdicts = [], []
+    scores, verdicts, drivers = [], [], []
     for s, pi in zip(samples, p):
         raw_findings = evaluate_reflex(s["raw"])
         fused = []
@@ -90,15 +92,13 @@ def fused_verdicts(samples, p, threshold, fusion_k):
         if pi is not None and not raw_findings and pi >= threshold:
             eff, _w = fuse_severity(round(pi, 2), pi, threshold, fusion_k)
             fused.append({"rule_id": "L1", "severity": eff})
-        # imported directly from the agent, same guarantee as
-        # evaluate_reflex: the experiment can never drift from the
-        # deployed formula
-        risk = composite_risk(fused, pi)
+        risk, driver = composite_risk_detail(
+            fused, pi, variant=risk_variant,
+            p_threshold=threshold, fusion_k=fusion_k)
         scores.append(risk)
-        # verdict mirrors main()'s boundary, which reads the ROUNDED
-        # composite_risk output ("healthy" if risk < 0.5)
+        drivers.append(driver)
         verdicts.append(1 if risk >= 0.5 else 0)
-    return np.array(scores), np.array(verdicts)
+    return np.array(scores), np.array(verdicts), np.array(drivers)
 
 def load_snapshots(dataset_dir):
     paths = sorted(glob.glob(os.path.join(dataset_dir, "*.json")))
@@ -153,7 +153,7 @@ def l1_probabilities(samples, keys, seed, folds):
     y = np.array([s["label"] for s in samples])
     minority = min(Counter(y).values())
     if minority < 2:
-        sys.esit("[-] minority class has < 2 samples; stratified CV "
+        sys.exit("[-] minority class has < 2 samples; stratified CV "
                  "cannot split it (need at least 2 per class)")
     n_folds = min(folds, minority)
     skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
@@ -225,7 +225,7 @@ def main():
     hyb_pred = ((l0_pred == 1) | (l1_pred == 1)).astype(int)
     int_pred = ((l0_pred == 1) & (l1_pred == 1)).astype(int)
 
-    fused_scores, fused_pred = fused_verdicts(
+    fused_scores, fused_pred, fused_drivers = fused_verdicts(
         samples, p, args.p_threshold, args.fusion_k)
 
     detectors = {
@@ -237,6 +237,12 @@ def main():
 
     detectors["W_FUSED (agent verdict)"] = detector_metrics(
         y, fused_pred, fused_scores)
+    for v in RISK_VARIANTS:
+        if v == "status_quo":
+            continue
+        sc, pr, _drv = fused_verdicts(samples, p, args.p_threshold,
+                                      args.fusion_k, v)
+        detectors[f"W_FUSED[{v}]"] = detector_metrics(y, pr, sc)
 
     # ---- analysis: which samples does each layer catch/miss? --------------
     only_l0 = only_l1 = both = neither = 0
@@ -291,18 +297,21 @@ def main():
             })
     if args.fusion_grid:
         grid_rows = []
-        for k in (0.0, 0.25, 0.5, 0.75, 1.0):
-            for thr in (0.3, 0.4, 0.5, 0.6, 0.7):
-                sc, pr = fused_verdicts(samples, p, thr, k)
-                m = detector_metrics(y, pr, sc)
-                grid_rows.append({
-                    "fusion_k": k, "p_threshold": thr,
-                    "verdict_precision": m["precision"],
-                    "verdict_recall": m["recall"],
-                    "verdict_f1": m["f1"],
-                    "risk_roc_auc": m["roc_auc"],
-                    "clean_false_alarms": m["fp"],
-                })
+        for v in RISK_VARIANTS:
+            for k in (0.0, 0.25, 0.5, 0.75, 1.0):
+                for thr in (0.3, 0.4, 0.5, 0.6, 0.7):
+                    sc, pr, _drv = fused_verdicts(samples, p, thr, k, v)
+                    m = detector_metrics(y, pr, sc)
+                    grid_rows.append({
+                        "risk_variant": v,
+                        "fusion_k": k, "p_threshold": thr,
+                        "verdict_precision": m["precision"],
+                        "verdict_recall": m["recall"],
+                        "verdict_f1": m["f1"],
+                        "risk_roc_auc": m["roc_auc"],
+                        "clean_false_alarms": m["fp"],
+                        "missed_vulnerable": m["fn"],
+                    })
 
     # ---- report -----------------------------------------------------------
     os.makedirs(args.out, exist_ok=True)
@@ -412,6 +421,10 @@ def main():
             "k": args.fusion_k,
             "p_threshold": args.p_threshold,
             "w_fused": detectors["W_FUSED (agent verdict)"],
+            "verdict_driver_counts": dict(Counter(fused_drivers.tolist())),
+            "risk_variants_headline": {
+                name: m for name, m in detectors.items()
+                if name.startswith("W_FUSED")},
             "hybrid_regression_holds": (
                 detectors["HYBRID (union)"]["recall"]
                 >= max(detectors["L0 (reflex)"]["recall"],
@@ -436,15 +449,17 @@ def main():
 
     if args.fusion_grid:
         with open(os.path.join(args.out, "fusion_sweep.csv"), "w") as fh:
-            fh.write("fusion_k,p_threshold,verdict_precision,"
+            fh.write("risk_variant,fusion_k,p_threshold,verdict_precision,"
                      "verdict_recall,verdict_f1,risk_roc_auc,"
-                     "clean_false_alarms\n")
+                     "clean_false_alarms,missed_valnerable\n")
             for r in grid_rows:
-                fh.write(f"{r['fusion_k']},{r['p_threshold']},"
+                auc = ("" if r["risk_roc_auc"] is None
+                       else round(r["risk_roc_auc"], 4))
+                fh.write(f"{r['risk_variant']},{r['fusion_k']},"
+                         f"{r['p_threshold']},"
                          f"{r['verdict_precision']:.4f},{r['verdict_recall']:.4f},"
-                         f"{r['verdict_f1']:.4f},"
-                         f"{r['risk_roc_auc'] if r['risk_roc_auc'] is None else round(r['risk_roc_auc'], 4)},"
-                         f"{r['clean_false_alarms']}\n")
+                         f"{r['verdict_f1']:.4f},{auc},"
+                         f"{r['clean_false_alarms']},{r['missed_vulnerable']}\n")
         print(f"[+] fusion grid -> fusion_sweep.csv")
 
     print("\n=== Headline ===")

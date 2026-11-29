@@ -616,16 +616,59 @@ def plan(con, findings, alpha=ALPHA_DEFAULT, beta=BETA_DEFAULT,
     return steps
 
 
-def composite_risk(findings, p_vuln):
-    """Reflex saturation risk fused with classifier probability (max fusion)."""
+# Composite-risk variants (issue #22). Which terms may drive the verdict
+# boundary beyond the fused-reflex saturation sum:
+#   status_quo      : max(fused reflex saturation, raw p), current behavior
+#   gated_max       : raw p enters the max only when it corroborates the
+#                     findings (p >= threshold) or when no findings exist
+#                     (quiet-host compound pathway preserved); a dissenting
+#                     classifier can no longer rescue a dampened verdict
+#   modulated_p     : p is weighted with the same K/thr governor as finding
+#                     severities before the max, so near-threshold
+#                     probabilities stop crossing 0.5 unaided
+#   severities_only : no p term in the max; the L1-only compound pathway
+#                     survives through its fused finding severity
+RISK_VARIANTS = ("status_quo", "gated_max", "modulated_p", "severities_only")
+
+
+def composite_risk_detail(findings, p_vuln, variant="status_quo",
+                          p_threshold=P_THRESHOLD_DEFAULT,
+                          fusion_k=FUSION_K_DEFAULT):
+    """Composite risk plus verdict driver (issue #22 acceptance criterion 3).
+
+    Returns (risk, driver). driver names the fusion site that produced
+    the maximum: 'reflex_fused' (saturating sum of fused finding
+    severities) or 'classifier_term'. Fail-static: p_vuln None always
+    yields driver 'reflex_fused'. Unknown variants raise ValueError;
+    callers validate against RISK_VARIANTS.
+    """
+    if variant not in RISK_VARIANTS:
+        raise ValueError(f"unknown composite-risk variant: {variant}")
     if findings:
         total = sum(f["severity"] for f in findings)
         reflex_risk = 1.0 - pow(2.718281828, -total)     # saturating sum
     else:
         reflex_risk = 0.0
+    terms = [(reflex_risk, "reflex_fused")]
     if p_vuln is not None:
-        return round(max(reflex_risk, p_vuln), 3)
-    return round(reflex_risk, 3)
+        if variant == "status_quo":
+            terms.append((p_vuln, "classifier_term"))
+        elif variant == "gated_max":
+            if not findings or p_vuln >= p_threshold:
+                terms.append((p_vuln, "classifier_term"))
+        elif variant == "modulated_p":
+            weight = 1.0 + fusion_k * (p_vuln - p_threshold)
+            terms.append((max(0.0, min(1.0, p_vuln * weight)),
+                          "classifier_term"))
+        # severities_only: the classifier term never enters the max
+    risk, driver = max(terms, key=lambda t: t[0])
+    return round(risk, 3), driver
+
+
+def composite_risk(findings, p_vuln):
+    """Back-compat scalar wrapper (status quo). Experiments and new
+    callers should use composite_risk_detail for variant/driver access."""
+    return composite_risk_detail(findings, p_vuln)[0]
 
 
 # ===========================================================================
@@ -782,7 +825,7 @@ def execute_plan(con, scan_id, findings_rows, steps, yes_all=False):
 # ===========================================================================
 
 def write_report(path, snap, scan_id, findings, p_vuln, deltas, delta_note,
-                 risk, steps, l1_note):
+                 risk, steps, l1_note, risk_variant=None, verdict_driver=None):
     lines = [
         f"# AutoSecure Assessment — Scan #{scan_id}",
         "",
@@ -791,6 +834,8 @@ def write_report(path, snap, scan_id, findings, p_vuln, deltas, delta_note,
         f"**Collected**: {snap['meta'].get('collected_at')}",
         f"- **Composite risk**: **{risk:.3f}** "
         f"(classifier p={p_vuln if p_vuln is not None else 'n/a'})",
+        f"- **Verdict driver**: `{verdict_driver or 'reflex_fused'}` "
+        f"(risk variant: {risk_variant or 'status_quo'})",
         f"- **L1 status**: {l1_note}",
         f"- **Drift**: {delta_note}",
         "",
@@ -868,6 +913,10 @@ def main():
                     help="fusion modulation strength K; weight = "
                          "1 + K*(p - threshold); 0 disables modulation "
                          "(default: 0.5)")
+    ap.add_argument("--risk-variant", choices=RISK_VARIANTS, default="status_quo",
+                    help="composite-risk formulation (issue #22); "
+                         "model-absent runs behave identically under all "
+                         "variants (fail-static)")
     ap.add_argument("--coeffs", default=COEFFS_PATH,
                     help="persisted planner coefficients JSON "
                          "(default: models/planner_coeffs.json)")
@@ -938,7 +987,9 @@ def main():
             pass # fail-static: corrupt history never blocks scan
     for f in findings:
         f["_raw"] = snap["features_raw"]
-    risk = composite_risk(findings, p_vuln)
+    risk, verdict_driver = composite_risk_detail(
+            findings, p_vuln, variant=args.risk_variant,
+            p_threshold=args.p_threshold, fusion_k=args.fusion_k)
     steps = plan(con, findings, alpha=resolved_alpha, beta=resolved_beta,
                  gamma=resolved_gamma)
 
@@ -975,12 +1026,15 @@ def main():
     os.makedirs(scans_dir, exist_ok=True)
     report_path = resolve_report_path(args.report)
     write_report(report_path, snap, scan_id, findings, p_vuln, deltas,
-                 delta_note, risk, steps, l1_note)
+                 delta_note, risk, steps, l1_note,
+                 risk_variant=args.risk_variant, verdict_driver=verdict_driver)
 
     result = {
         "scan_id": scan_id,
         "host": snap["meta"].get("host_id"),
         "composite_risk": risk,
+        "risk_variant": args.risk_variant,
+        "verdict_driver": verdict_driver,
         "classifier_p_vulnerable": p_vuln,
         "l1_status": l1_note,
         "drift": delta_note,

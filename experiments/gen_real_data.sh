@@ -1,230 +1,218 @@
 #!/usr/bin/env bash
-# gen_real_data.sh - AutoSecure real-data generator (Proxmox, dir-storage edition)
+# gen_real_data_zfs.sh - AutoSecure real-data generator (Proxmox ZFS edition)
 #
-# Adapted for HWHS-001: dir-backed storage forbids pct clone, so per-sample
-# isolation is achieved by wiping and restoring a scratch container from the
-# six pristine tar captures (pristine-901..906.tar.gz), each of which embeds
-# the collector suite.
+# Clone-per-sample on ZFS: pct clone from a pristine parent snapshot,
+# inject one world, collect, destroy. No scratch containers, no tar restores.
+#
+# Farm parents:
+#   901 deb12-c01 minimal    (snapshot: pristine)
+#   902 deb12-c02 server     (snapshot: pristine-profiled)
+#   903 deb12-c03 desktop    (snapshot: pristine-profiled)
+#   904 deb13-c01 minimal    (snapshot: pristine)
+#   905 deb13-c02 server     (snapshot: pristine-profiled)
+#   906 deb13-c03 desktop    (snapshot: pristine-profiled)
+#
+# Notable environment facts baked in:
+#   - fail2ban starts late on container first boot (network-online ordering);
+#     harvest warms it up and settles before collecting
+#   - nohup does NOT reliably survive pct exec scope; listeners use systemd-run
+#   - M10/M15 are port-signal stand-ins (no telnetd/snmpd in the air gap)
+#   - M05 plants in /tmp and /var/tmp (the collector scans only those roots)
+#   - M14 excluded: unattended-upgrades not installable offline
 #
 # Usage:
-#   PRISTINE_DIR=/root REPLICAS=2 ./gen_real_data.sh /mnt/usb/real_out
+#   REPLICAS=1 ./gen_real_data_zfs.sh /root/real_dryrun
 #
 set -euo pipefail
 
-PRISTINE_DIR="${PRISTINE_DIR:-/root}"
 REPLICAS="${REPLICAS:-2}"
-SCRATCH_VMID="${SCRATCH_VMID:-9100}"
-MOUNT_BASE="${MOUNT_BASE:-/mnt/ctgen}"
+START_VMID="${START_VMID:-9200}"
 OUT="${1:-./real_out}"
 
-# Parents: 901/904 minimal, 902/905 server, 903/906 desktop-adjacent (deb12/deb13)
-PARENTS_ALL=(901 902 903 904 905 906)
-CLEAN_PARENTS=(901 902 903 904 905 906)
-VULN_PARENT_POOL=(902 905 903 906 901 904)   # rotate vuln worlds across personalities
+declare -A WORLD_POOL=(
+  [M01]="902 905 901 904"
+  [M02]="902 905 901 904"
+  [M03]="902 905 901 904"
+  [M04]="901 902 904 905"
+  [M05]="901 903 904 906"
+  [M06]="902 903 905 906"
+  [M07]="902 903 905 906"
+  [M08]="901 902 904 905"
+  [M09]="901 904 902 905"
+  [M10]="903 906 902 905"
+  [M11]="901 903 904 906"
+  [M12]="901 902 904 905"
+  [M13]="902 905 901 904"
+  [M15]="903 906 905 902"
+)
+CLEAN_POOL="901 902 903 904 905 906"
 
-# Worlds matching synth_dataset.py misconfig-world keys (M13/M14/M15 added:
-# they exist in the synth EFFECTS map; see caveats in NOTES section below).
 WORLDS=(M01 M02 M03 M04 M05 M06 M07 M08 M09 M10 M11 M12 M13 M15 CLEAN)
 
-CT_TPL12="/var/lib/vz/template/cache/debian-12-standard_12.12-1_amd64.tar.zst"
-CT_TPL13="/var/lib/vz/template/cache/debian-13-standard_13.1-2_amd64.tar.zst"
-SCRATCH_TPL12="$CT_TPL12"   # scratch is always rebuilt from template then restored
-NET="name=eth0,bridge=vmbr0,ip=dhcp"
+snapshot_of() {
+  case $1 in
+    902|903|905|906) echo pristine-profiled;;
+    *) echo pristine;;
+  esac
+}
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-require_files() {
-  for f in "$PRISTINE_DIR"/pristine-{901,902,903,904,905,906}.tar.gz; do
-    [ -f "$f" ] || die "missing pristine capture: $f"
-  done
-}
-
-disk_of() { echo "/var/lib/vz/images/$1/vm-$1-disk-0.raw"; }
-
-scratch_create() {
-  pct destroy "$SCRATCH_VMID" --purge >/dev/null 2>&1 || true
-  pct create "$SCRATCH_VMID" "$SCRATCH_TPL12" \
-    --hostname scratch-gen --cores 2 --memory 1024 --swap 512 \
-    --net0 "$NET" --rootfs local:8 --unprivileged 1
-}
-
-scratch_restore() {
-  local parent=$1
-  pct stop "$SCRATCH_VMID" >/dev/null 2>&1 || true
-  mkdir -p "$MOUNT_BASE"
-  mount -o loop,rw "$(disk_of "$SCRATCH_VMID")" "$MOUNT_BASE" \
-    || die "loop-mount rw failed for scratch"
-  rm -rf "$MOUNT_BASE"/* "$MOUNT_BASE"/.[!.]* 2>/dev/null || true
-  tar xzf "$PRISTINE_DIR/pristine-$parent.tar.gz" -C "$MOUNT_BASE"
-  umount "$MOUNT_BASE"
-}
-
 inject() {
-  local world=$1
+  local vmid=$1 world=$2
   case "$world" in
-    M01)  # ssh PermitRootLogin yes (synth: raw ssh.permit_root_login="yes")
-      pct exec "$SCRATCH_VMID" -- sed -i \
+    M01)  # ssh PermitRootLogin yes
+      pct exec "$vmid" -- sed -i \
         's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
       ;;
     M02)  # ssh PasswordAuthentication yes
-      pct exec "$SCRATCH_VMID" -- sed -i \
+      pct exec "$vmid" -- sed -i \
         's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
       ;;
     M03)  # ssh PermitEmptyPasswords yes
-      pct exec "$SCRATCH_VMID" -- sed -i \
+      pct exec "$vmid" -- sed -i \
         's/^#\?PermitEmptyPasswords.*/PermitEmptyPasswords yes/' /etc/ssh/sshd_config
       ;;
-    M04)  # shadow group- and world-writable (synth raw: shadow_permissions 666)
-      pct exec "$SCRATCH_VMID" -- chmod 666 /etc/shadow
+    M04)  # shadow world/group writable (synth semantics: 666)
+      pct exec "$vmid" -- chmod 666 /etc/shadow
       ;;
-    M05)  # two world-writable dirs, no sticky bit
-      pct exec "$SCRATCH_VMID" -- bash -c \
-        'mkdir -p /opt/share /srv/inbox && chmod -R a+w /opt/share /srv/inbox'
+    M05)  # world-writable dirs, no sticky bit, inside scanned roots /tmp,/var/tmp
+      pct exec "$vmid" -- bash -c \
+        'mkdir -p /tmp/.share /var/tmp/inbox && chmod a+w /tmp/.share /var/tmp/inbox'
       ;;
     M06)  # account with empty password
-      pct exec "$SCRATCH_VMID" -- bash -c \
+      pct exec "$vmid" -- bash -c \
         'useradd -m victim01 2>/dev/null || true; passwd -d victim01'
       ;;
-    M07)  # sudoers NOPASSWD entry for the victim account
-      pct exec "$SCRATCH_VMID" -- bash -c \
+    M07)  # sudoers NOPASSWD entry
+      pct exec "$vmid" -- bash -c \
         'id victim01 >/dev/null 2>&1 || useradd -m victim01; \
-         echo "victim01 ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/victim01 && chmod 440 /etc/sudoers.d/victim01'
+         echo "victim01 ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/victim01 \
+         && chmod 440 /etc/sudoers.d/victim01'
       ;;
-    M08)  # weak password policy in login.defs
-      pct exec "$SCRATCH_VMID" -- sed -i -e \
+    M08)  # weak password policy
+      pct exec "$vmid" -- sed -i -e \
         's/^#\?\(PASS_MIN_LEN\).*/\1 0/' -e 's/^#\?\(PASS_MAX_DAYS\).*/\1 99999/' \
         /etc/login.defs
       ;;
-    M09)  # firewall disabled (absent ufw/nft counts; see NOTES)
-      pct exec "$SCRATCH_VMID" -- bash -c \
+    M09)  # firewall disabled (absent/disabled ufw/nft/iptables)
+      pct exec "$vmid" -- bash -c \
         'systemctl disable --now ufw 2>/dev/null || true; \
          systemctl disable --now nftables 2>/dev/null || true; \
          iptables -F 2>/dev/null || true'
       ;;
-    M10)  # telnet listener on 23 (caveat: no inetutils-telnetd in air gap)
-      pct exec "$SCRATCH_VMID" -- bash -c \
-        'if command -v in.telnetd >/dev/null; then \
-           systemctl start telnet.socket 2>/dev/null || in.telnetd; \
-         else \
-           python3 -c "
-import socket, threading, sys
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind((\"0.0.0.0\", 23)); s.listen(5)
-def serve():
-    while True:
-        try: c, _ = s.accept(); c.close()
-        except OSError: return
-threading.Thread(target=serve, daemon=True).start()" & \
-         fi'
+    M10)  # TCP listener on 23 (port signal; no telnetd in air gap)
+      pct exec "$vmid" -- systemd-run --collect --unit=as-l23 \
+        python3 -c 'import socket,time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", 23)); s.listen(5)
+time.sleep(1800)'
       ;;
-    M11)  # extra SUID binaries (synth bumps a counter; we add real ones)
-      pct exec "$SCRATCH_VMID" -- bash -c \
+    M11)  # extra SUID binaries (synth bumps a counter; real files added)
+      pct exec "$vmid" -- bash -c \
         'cp /bin/sleep /tmp/.xs1 && chmod u+s /tmp/.xs1; \
-         cp /bin/cat /tmp/.xs2 && chmod u+s /tmp/.xs2'
+         cp /bin/cat  /tmp/.xs2 && chmod u+s /tmp/.xs2'
       ;;
     M12)  # world-writable /etc files (synth: 2)
-      pct exec "$SCRATCH_VMID" -- bash -c \
+      pct exec "$vmid" -- bash -c \
         'chmod 666 /etc/hosts /etc/motd'
       ;;
     M13)  # extra UID-0 account
-      pct exec "$SCRATCH_VMID" -- bash -c \
+      pct exec "$vmid" -- bash -c \
         'useradd -o -u 0 -g 0 -m backdoor01 2>/dev/null || true'
       ;;
-    M15)  # SNMP listener on 161 (python fallback, see NOTES)
-      pct exec "$SCRATCH_VMID" -- bash -c \
-        'if command -v snmpd >/dev/null; then systemctl start snmpd; else \
-           python3 -c "
-import socket, threading
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind((\"0.0.0.0\", 161)); s.listen(5)
-def serve():
-    while True:
-        try: c,_ = s.accept(); c.close()
-        except OSError: return
-threading.Thread(target=serve, daemon=True).start()" & \
-         fi'
+    M15)  # UDP listener on 161 (snmp checks TCP or UDP; snmpd absent in air gap)
+      pct exec "$vmid" -- systemd-run --collect --unit=as-l161 \
+        python3 -c 'import socket,time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("0.0.0.0", 161))
+time.sleep(1800)'
       ;;
     CLEAN)
-      :
-      ;;
+      : ;;
     *) die "world $world not implemented" ;;
   esac
 }
 
+parent_for() {
+  local world=$1 idx=$2
+  local pool
+  if [ "$world" = "CLEAN" ]; then
+    pool="$CLEAN_POOL"
+  else
+    pool="${WORLD_POOL[$world]}"
+  fi
+  echo $pool | cut -d" " -f$(( (idx % $(echo $pool | wc -w)) + 1 ))
+}
+
 wait_ready() {
-  local i
+  local vmid=$1 i
   for i in $(seq 1 30); do
-    pct exec "$SCRATCH_VMID" -- true 2>/dev/null && return 0
+    pct exec "$vmid" -- true 2>/dev/null && return 0
     sleep 1
   done
-  die "scratch CT never became exec-ready"
+  return 1
 }
-
-parent_for() {
-  # clean worlds rotate across all six parents; vuln worlds draw from the pool
-  echo "$1"
-}
-
-next_clean_parent() {
-  local idx=${CLEAN_CURSOR:-0}
-  echo "${CLEAN_PARENTS[$((idx % ${#CLEAN_PARENTS[@]}))]}"
-  CLEAN_CURSOR=$((idx + 1))
-}
-
-# - collector entry in pristine tar layout: /root/collector/collect.py
-COLLECT_REL="root/collector/collect.py"
 
 harvest_one() {
-  local world=$1 replica=$2 parent=$3
+  local world=$1 replica=$2 parent=$3 vmid=$4
   local dir="$OUT/$world"
   mkdir -p "$dir"
 
-  scratch_restore "$parent"
-  pct start "$SCRATCH_VMID"
-  wait_ready
+  pct clone "$parent" "$vmid" \
+    --hostname "as-${world,,}-${replica}" \
+    --snapname "$(snapshot_of "$parent")" \
+    || die "clone of $parent failed for $world"
+  pct start "$vmid" >/dev/null
+  wait_ready "$vmid" || { pct stop "$vmid" 2>/dev/null; pct destroy "$vmid" --purge; die "CT $vmid never ready"; }
 
-  inject "$world"
-  sleep 1  # let writes settle
+  # settle: let the clone finish booting; force profile services to steady
+  # state (fail2ban starts late on first container boot due to network-online
+  # ordering). A real server sampled at steady state has fail2ban running;
+  # this makes that deterministic instead of race-dependent.
+  sleep 10
+  pct exec "$vmid" -- bash -c 'systemctl start fail2ban >/dev/null 2>&1 || true'
+  sleep 2
 
-  pct exec "$SCRATCH_VMID" -- bash -c \
-    "python3 /$COLLECT_REL --host-id as-${world}-${replica} --tag ${world,,}-r${replica} --out /root/snaps"
+  inject "$vmid" "$world"
+  sleep 3   # let writes and listener binds settle
+
+  local lbl="vulnerable"
+  [ "$world" = "CLEAN" ] && lbl="clean"
+  local extra=""
+  [ "$world" != "CLEAN" ] && extra="--inject $world"
+
+  local outp="/root/snaps_run"
+  pct exec "$vmid" -- bash -c "rm -rf $outp && mkdir -p $outp && cd /root/collector && python3 collect.py --host-id as-${world,,}-${replica} --tag ${world,,}-r${replica} --label $lbl $extra --out $outp" \
+    || { pct stop "$vmid" 2>/dev/null; pct destroy "$vmid" --purge; die "collect failed for $world rep$replica"; }
 
   local snap
-  snap=$(pct exec "$SCRATCH_VMID" -- bash -c 'ls /root/snaps')
-  pct pull "$SCRATCH_VMID" "/root/snaps/$snap" "$dir/rep${replica}.json"
+  snap=$(pct exec "$vmid" -- bash -c "ls $outp")
+  pct pull "$vmid" "$outp/$snap" "$dir/rep${replica}.json"
 
-  echo "  ok: $world/rep${replica} (parent $parent) -> $dir/rep${replica}.json"
+  pct stop "$vmid"
+  pct destroy "$vmid" --purge
+  echo "  ok: $world rep$replica (parent $parent) -> $dir/rep${replica}.json"
 }
 
 main() {
-  require_files
-  mkdir -p "$OUT" "$MOUNT_BASE"
+  mkdir -p "$OUT"
   : > "$OUT/manifest.csv"
   echo "world,replica,parent,host_id,label,file" > "$OUT/manifest.csv"
 
-  scratch_create
-
-  # predefine rotation indices
-  VULN_IDX=0
-  CLEAN_CURSOR=0
-
-  local label parent
+  local vmid=$START_VMID label parent
   for world in "${WORLDS[@]}"; do
     for r in $(seq 1 "$REPLICAS"); do
-      if [ "$world" = "CLEAN" ]; then
-        parent=$(next_clean_parent); label="clean"
-      else
-        parent=${VULN_PARENT_POOL[$((VULN_IDX % ${#VULN_PARENT_POOL[@]}))]}
-        VULN_IDX=$((VULN_IDX + 1)); label="vulnerable"
-      fi
-      echo "$world,$r,$parent,as-${world}-${r},$label,$world/rep${r}.json" \
+      parent=$(parent_for "$world" "$r")
+      if [ "$world" = "CLEAN" ]; then label="clean"; else label="vulnerable"; fi
+      echo "$world,$r,$parent,as-${world,,}-${r},$label,$world/rep${r}.json" \
         >> "$OUT/manifest.csv"
-      harvest_one "$world" "$r" "$parent"
+      harvest_one "$world" "$r" "$parent" "$vmid"
+      vmid=$((vmid + 1))
     done
   done
-
-  pct destroy "$SCRATCH_VMID" --purge || true
-  echo "Done. Snapshots in $OUT"
+  echo "Done. $(( $(wc -l < "$OUT/manifest.csv") - 1 )) samples in $OUT"
 }
 
 main "$@"

@@ -276,9 +276,9 @@ Stating limits up front is deliberate: a security tool that can't articulate its
 - [x] Severity fusion + fusion-grid experiment (verdict-level false alarms 50 → 4 at preserved hybrid recall)
 - [x] Composite-risk variant sweep (issue #22): gated_max / modulated_p / severities_only vs. deployed verdict
 - [x] Initial real-data collection + transfer holdout (45 snapshots from Proxmox LXC clone loop, `eval_holdout.py`)
-- [ ] Break phase continuation: expand real clean class, rerun arbitration on real data
+- [x] Break phase continuation: expand real clean class, rerun arbitration on real data
 - [ ] Real-host DNF backend verification (issue #10; currently 3 xfails)
-- [ ] Tag v1.0.0 release (milestone closure, release notes)
+- [x] Tag v1.0.0 release (milestone closure, release notes)
 - [ ] Final report + presentation
 
 ## Roadmap

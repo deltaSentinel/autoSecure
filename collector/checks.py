@@ -19,7 +19,7 @@ import os
 import pwd
 import re
 
-from common import sh, sh_bool, read_file, stat_octal
+from common import sh, sh_bool, sh_rc, read_file, stat_octal
 from backends import detect_backend
 
 
@@ -114,11 +114,16 @@ def check_filesystem():
     raw["world_writable_files_in_etc"] = n
 
     # world-writable dirs WITHOUT the sticky bit in /tmp and /var/tmp
-    out = sh(["find", "/tmp", "/var/tmp", "-xdev", "-type", "d",
+    rc = sh_rc(["find", "/tmp", "/var/tmp", "-xdev", "-type", "d",
               "-perm", "-0002", "!", "-perm", "-1000"],
              timeout=20)
     if rc == 0:
-        raw["world_writable_dirs_no_sticky"] = len([l for l in (out or "").splitlines() if l.strip()])
+        out = sh(["find", "/tmp", "/var/tmp", "-xdev", "-type", "d",
+                  "-perm", "-0002", "!", "-perm", "-1000"],
+                 timeout=20, ignore_rc=True)
+        raw["world_writable_dirs_no_sticky"] = (
+            len([l for l in out.splitlines() if l.strip()]) if out else 0
+        )
     else:
         raw["world_writable_dirs_no_sticky"] = None 
         errs.append("fs:tmp_scan_failed")

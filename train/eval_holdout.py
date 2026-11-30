@@ -4,8 +4,8 @@ import glob, json, os, sys
 import numpy as np, joblib
 
 dataset = sys.argv[1] if len(sys.argv) > 1 else "../dataset_real"
-model = joblib.load("../models/model.joblib")
-keys = json.load(open("../models/feature_keys.json"))["feature_keys"]
+model = joblib.load("models/model.joblib")
+keys = json.load(open("models/feature_keys.json"))["feature_keys"]
 
 snaps, skipped = [], 0
 for p in sorted(glob.glob(os.path.join(dataset, "*.json"))):
